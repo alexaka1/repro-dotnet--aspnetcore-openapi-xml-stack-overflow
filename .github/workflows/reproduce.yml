@@ -1,0 +1,85 @@
+name: Reproduce
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    name: ${{ matrix.os }}, .NET ${{ matrix.dotnet }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, ubuntu-latest, ubuntu-24.04-arm]
+        dotnet: ['10', '11']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # A reused build process would keep the stack limit of an earlier case.
+      MSBUILDDISABLENODEREUSE: '1'
+      DOTNET_CLI_USE_MSBUILD_SERVER: '0'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Switch to .NET 11
+        if: matrix.dotnet == '11'
+        run: |
+          (Get-Content global.json -Raw).Replace('10.0.405', '11.0.101') | Set-Content global.json
+          (Get-Content Repro.csproj -Raw).Replace('net10.0', 'net11.0').Replace('10.0.16', '11.0.1') | Set-Content Repro.csproj
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          global-json-file: global.json
+      - run: dotnet --info
+      # A green job means every case behaved as listed here, including the crashes.
+      - name: Check each case
+        run: |
+          $cases = @(
+            @{ Name = 'Debug, 12000 methods'; Args = @(); Crash = $IsWindows }
+            @{ Name = 'Debug, 12000 methods, no parameter comments'; Args = @('-NoParameterComments'); Crash = $false }
+            @{ Name = 'Debug, 1000 methods'; Args = @('-Count', '1000'); Crash = $false }
+            @{ Name = 'Release, 12000 methods'; Args = @('-Configuration', 'Release'); Crash = $false }
+            @{ Name = 'Release, 24000 methods'; Args = @('-Configuration', 'Release', '-Count', '24000'); Crash = $IsWindows }
+          )
+          if ($IsLinux) {
+            $cases += @{ Name = 'Debug, 12000 methods, 1536 KB stack'; Args = @(); Crash = $true; Stack = 1536 }
+            $cases += @{ Name = 'Debug, 12000 methods, no parameter comments, 1536 KB stack'; Args = @('-NoParameterComments'); Crash = $false; Stack = 1536 }
+            "Default stack limit: $(bash -c 'ulimit -S -s') KB"
+          }
+          $summary = @('| Case | Build exit code | Crash in GenerateCacheEntries | Exporter exit code | Document written |', '|---|---|---|---|---|')
+          $unexpected = 0
+          foreach ($case in $cases) {
+            foreach ($path in 'bin', 'obj') { if (Test-Path $path) { Remove-Item $path -Recurse -Force } }
+            Write-Host "::group::$($case.Name)"
+            $arguments = @('-NoProfile', '-File', './repro.ps1') + $case.Args
+            if ($case.Stack) {
+              $log = bash -c "ulimit -S -s $($case.Stack) && exec pwsh `"`$@`"" -- @arguments 2>&1 | Out-String -Width 4000
+            } else {
+              $log = pwsh @arguments 2>&1 | Out-String -Width 4000
+            }
+            $exit = $LASTEXITCODE
+            $log -split '\r?\n' | Select-Object -First 25 | ForEach-Object { $_.Substring(0, [Math]::Min(400, $_.Length)) }
+            Write-Host '::endgroup::'
+            $crashed = $log -match 'XmlCommentCache\.GenerateCacheEntries\(\)'
+            $exporter = if ($log -match 'exited with code (-?\d+)') { $Matches[1] } else { 0 }
+            $written = Test-Path obj/Repro.json
+            $summary += "| $($case.Name) | $exit | $crashed | $exporter | $written |"
+            if ($crashed -ne $case.Crash -or $written -eq $case.Crash -or ($exit -ne 0) -ne $case.Crash) { $unexpected++; Write-Host "::error::Unexpected result: $($case.Name)" }
+          }
+          $summary
+          $summary | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit $unexpected
+      - name: Show the method prologue
+        if: always()
+        run: |
+          $env:DOTNET_JitDisasm = '*GenerateCacheEntries'
+          $env:DOTNET_JitStdOutFile = Join-Path $env:RUNNER_TEMP 'jit.log'
+          pwsh -NoProfile -File ./repro.ps1 > $null
+          Get-Content $env:DOTNET_JitStdOutFile -First 30
+          exit 0
